@@ -5,6 +5,11 @@ on:
     # 8:00 AM Spain (UTC+2 verano = 6:00 UTC / UTC+1 invierno = 7:00 UTC)
     - cron: '0 6 * * *'
   workflow_dispatch:
+    inputs:
+      accept_drop:
+        description: 'Aceptar una caída de capital superior al 5% (solo si has verificado que es real)'
+        type: boolean
+        default: false
 
 jobs:
   send-report:
@@ -22,6 +27,7 @@ jobs:
           FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
           FIREBASE_EMAIL: ${{ secrets.FIREBASE_EMAIL }}
           FIREBASE_PASSWORD: ${{ secrets.FIREBASE_PASSWORD }}
+          ACCEPT_DROP: ${{ github.event.inputs.accept_drop }}
         run: |
           node << 'EOF'
           const https = require('https');
@@ -169,32 +175,62 @@ jobs:
             } catch { return 0; }
           }
 
-          async function getTransfersTotalForToken(address, tokenAddress) {
-            try {
-              let total = 0, count = 0, cursor = null, pages = 0;
-              const byMonth2026 = new Array(13).fill(0);
-              let total2026 = 0, count2026 = 0;
-              while (pages < 20) {
-                const url = `https://deep-index.moralis.io/api/v2.2/${address}/erc20/transfers?chain=0x89&contract_addresses[]=${tokenAddress}&limit=100${cursor ? '&cursor=' + cursor : ''}`;
-                const data = await fetchJson(url, { headers: { 'accept': 'application/json', 'X-API-Key': MORALIS_KEY } });
-                if (!data.result?.length) break;
-                data.result
-                  .filter(tx => tx.to_address?.toLowerCase() === address.toLowerCase())
-                  .forEach(tx => {
-                    const val = parseInt(tx.value) / 1e6;
-                    total += val; count++;
-                    const ts = new Date(tx.block_timestamp);
-                    if (ts.getFullYear() === 2026) {
-                      total2026 += val; count2026++;
-                      byMonth2026[ts.getMonth() + 1] += val;
-                    }
+          const RETRY_MS = parseInt(process.env.MORALIS_RETRY_MS || '1500', 10);
+          const PAGE_DELAY_MS = parseInt(process.env.MORALIS_PAGE_DELAY_MS || '150', 10);
+          const MAX_PAGES = 100;
+
+          // Llamada a Moralis con reintentos. Si no responde bien, LANZA error (nunca devuelve ceros como si fueran datos).
+          async function moralisGet(url) {
+            let lastErr = 'sin respuesta';
+            for (let attempt = 1; attempt <= 4; attempt++) {
+              try {
+                const r = await new Promise((resolve, reject) => {
+                  const req = https.request(url, { headers: { 'accept': 'application/json', 'X-API-Key': MORALIS_KEY } }, res => {
+                    let data = '';
+                    res.on('data', c => data += c);
+                    res.on('end', () => resolve({ status: res.statusCode, data }));
                   });
-                cursor = data.cursor; pages++;
-                if (!cursor) break;
-                await new Promise(r => setTimeout(r, 150));
-              }
-              return { total, count, total2026, count2026, byMonth2026 };
-            } catch { return { total: 0, count: 0, total2026: 0, count2026: 0, byMonth2026: new Array(13).fill(0) }; }
+                  req.on('error', reject);
+                  req.setTimeout(30000, () => req.destroy(new Error('timeout')));
+                  req.end();
+                });
+                if (r.status === 200) {
+                  try { return JSON.parse(r.data); } catch (e) { lastErr = 'respuesta no JSON'; }
+                } else {
+                  lastErr = `HTTP ${r.status} ${String(r.data).replace(/\s+/g, ' ').slice(0, 120)}`;
+                  if (r.status === 401 || r.status === 403) break; // clave inválida o cuota agotada: reintentar no ayuda
+                }
+              } catch (e) { lastErr = e.message; }
+              await new Promise(res => setTimeout(res, RETRY_MS * attempt));
+            }
+            throw new Error('Moralis: ' + lastErr);
+          }
+
+          async function getTransfersTotalForToken(address, tokenAddress) {
+            let total = 0, count = 0, cursor = null, pages = 0;
+            const byMonth2026 = new Array(13).fill(0);
+            let total2026 = 0, count2026 = 0;
+            while (true) {
+              if (pages >= MAX_PAGES) throw new Error(`Moralis: demasiadas transferencias (más de ${MAX_PAGES * 100}); la lectura se truncaría`);
+              const url = `https://deep-index.moralis.io/api/v2.2/${address}/erc20/transfers?chain=0x89&contract_addresses[]=${tokenAddress}&limit=100${cursor ? '&cursor=' + cursor : ''}`;
+              const data = await moralisGet(url);
+              if (!data.result?.length) break;
+              data.result
+                .filter(tx => tx.to_address?.toLowerCase() === address.toLowerCase())
+                .forEach(tx => {
+                  const val = parseInt(tx.value) / 1e6;
+                  total += val; count++;
+                  const ts = new Date(tx.block_timestamp);
+                  if (ts.getFullYear() === 2026) {
+                    total2026 += val; count2026++;
+                    byMonth2026[ts.getMonth() + 1] += val;
+                  }
+                });
+              cursor = data.cursor; pages++;
+              if (!cursor) break;
+              await new Promise(r => setTimeout(r, PAGE_DELAY_MS));
+            }
+            return { total, count, total2026, count2026, byMonth2026 };
           }
 
           async function getTransfersTotal(address) {
@@ -234,7 +270,9 @@ jobs:
           async function fetchFiat(SAFES) {
             try {
               const res = await httpsGetFollowRedirects(SHEET_CSV_URL);
+              if (!res || res.trim().startsWith('<')) throw new Error('la hoja de fiat devolvió una página web en lugar de datos (¿dejó de estar publicada?)');
               const lines = res.trim().split('\n');
+              if (lines.length < 2) throw new Error('la hoja de fiat está vacía');
               const COL = { fecha: 4, proyecto: 5, importeEur: 8, usd: 11, estado: 13 };
               const SAFE_NAMES = SAFES.map(s => s.name);
               const result = {};
@@ -280,7 +318,7 @@ jobs:
                 }
               }
               return result;
-            } catch(e) { console.error('Sheet error:', e.message); return {}; }
+            } catch(e) { throw new Error('Hoja de fiat: ' + e.message); }
           }
 
           async function main() {
@@ -300,6 +338,7 @@ jobs:
             let totalCripto2026 = 0, totalCripto2026Txs = 0;
             const mCripto2026 = new Array(13).fill(0);
             const safeRows = [];
+            const moralisFailures = [];
 
             for (const safe of SAFES) {
               const fiat = fiatData[safe.name] || { totalEur: 0, totalUsd: 0, count: 0, byMonth: {} };
@@ -338,10 +377,18 @@ jobs:
               } else {
                 // Safe activo — consultar Moralis
                 console.log(`${safe.name}: activo — consultando blockchain`);
-                const [balance, transfers] = await Promise.all([
-                  getBalance(safe.address),
-                  getTransfersTotal(safe.address)
-                ]);
+                let transfers;
+                try {
+                  [, transfers] = await Promise.all([
+                    getBalance(safe.address),
+                    getTransfersTotal(safe.address)
+                  ]);
+                } catch (e) {
+                  moralisFailures.push(`${safe.name}: ${e.message}`);
+                  console.error(`${safe.name}: ERROR al leer blockchain — ${e.message}`);
+                  safeRows.push({ name: safe.name, fiatUsd: fiat.totalUsd, fiatEur: fiat.totalEur, cripto: 0, total: fiat.totalUsd, inversores: fiat.count, soldOut: false, failed: true });
+                  continue;
+                }
                 totalCripto += transfers.total;
                 totalCriptoTxs += transfers.count;
                 totalCripto2026 += transfers.total2026;
@@ -356,19 +403,36 @@ jobs:
             const totalInversores = safeRows.reduce((s, r) => s + r.inversores, 0);
             const totalCapital = totalFiatUsd + totalCripto;
 
+            console.log(`Fiat USD: ${fmt(totalFiatUsd)} | Cripto USD: ${fmt(totalCripto)} | Capital total: ${fmt(totalCapital)}`);
+            console.log('Detalle por safe (fiat | cripto | total):');
+            safeRows.forEach(r => console.log(`  ${r.name}${r.failed ? ' [ERROR blockchain]' : ''}: ${fmt(r.fiatUsd)} | ${fmt(r.cripto)} | ${fmt(r.total)}`));
+
             // ── Control de calidad: NO enviar cifras incompletas ──
             const prev = await firebaseJson('lastReport');
             const problems = [];
+            const acceptDrop = String(process.env.ACCEPT_DROP || '').toLowerCase() === 'true';
+            if (moralisFailures.length) problems.push(`Fallo al leer blockchain (Moralis) en ${moralisFailures.length} safe(s): ${moralisFailures.join(' · ')}`);
             if (!(totalCapital > 0)) problems.push('Capital total = 0');
             if (prev && typeof prev === 'object' && prev.total > 0) {
               if (SAFES.length < prev.safes) problems.push(`Nº de safes: ${SAFES.length} hoy vs ${prev.safes} en el último informe`);
-              if (totalCapital < prev.total * 0.95) problems.push(`Capital total ${fmt(totalCapital)} vs ${fmt(prev.total)} en el último informe (caída > 5%)`);
+              if (totalCapital < prev.total * 0.95) {
+                const msg = `Capital total ${fmt(totalCapital)} vs ${fmt(prev.total)} en el último informe (caída de ${fmt(prev.total - totalCapital)}, ${((1 - totalCapital / prev.total) * 100).toFixed(1)}%)`;
+                if (acceptDrop) console.warn('CAÍDA ACEPTADA MANUALMENTE:', msg);
+                else problems.push(msg);
+              }
             }
             if (problems.length) {
               console.error('INFORME BLOQUEADO:', problems.join(' | '));
+              const prevBy = (prev && typeof prev === 'object' && prev.bySafe) || {};
+              const td = 'style="padding:3px 10px;text-align:right;"';
+              const detalle = safeRows.map(r => {
+                const p = prevBy[r.name.replace(/[.$#\[\]\/]/g, '_')];
+                const d = (p == null) ? null : r.total - p;
+                return `<tr><td style="padding:3px 10px;">${r.name}${r.failed ? ' ⚠️' : ''}</td><td ${td}>${fmt(r.fiatUsd)}</td><td ${td}>${fmt(r.cripto)}</td><td ${td}>${fmt(r.total)}</td><td ${td}>${d == null ? '—' : (d < -1 ? '<b>' + fmt(d) + '</b>' : fmt(d))}</td></tr>`;
+              }).join('');
               await sendEmail(
                 `⚠️ Raised Capital — informe NO enviado (${new Date().toLocaleDateString('es-ES')})`,
-                `<div style="font-family:monospace;padding:24px;"><h3>⚠️ Informe diario bloqueado</h3><p>Las cifras de hoy no superan el control de calidad, así que no se ha enviado el informe para no reportar datos incompletos.</p><ul>${problems.map(p => `<li>${p}</li>`).join('')}</ul><p>Revisar la lista de safes en Firebase y la ejecución en GitHub Actions.</p></div>`,
+                `<div style="font-family:monospace;padding:24px;"><h3>⚠️ Informe diario bloqueado</h3><p>Las cifras de hoy no superan el control de calidad, así que no se ha enviado el informe para no reportar datos incompletos.</p><ul>${problems.map(p => `<li>${p}</li>`).join('')}</ul><p><b>Hoy:</b> Fiat ${fmt(totalFiatUsd)} · Cripto ${fmt(totalCripto)} · Total ${fmt(totalCapital)}${prev && prev.total ? ' (último informe: ' + fmt(prev.total) + ')' : ''}</p><table style="border-collapse:collapse;font-size:12px;"><tr style="background:#eee;"><th style="padding:3px 10px;text-align:left;">Safe</th><th style="padding:3px 10px;">Fiat</th><th style="padding:3px 10px;">Cripto</th><th style="padding:3px 10px;">Total</th><th style="padding:3px 10px;">vs último informe</th></tr>${detalle}</table><p>Si has comprobado que la cifra de hoy es correcta, relanza el workflow en GitHub Actions marcando "Aceptar una caída". Si no, revisa la ejecución en GitHub Actions.</p></div>`,
                 ALERT_TO
               );
               process.exit(1);
@@ -590,7 +654,7 @@ jobs:
             console.log('Email sent successfully!');
 
             // Guardar referencia para el control de calidad del informe siguiente
-            const refBody = JSON.stringify({ total: totalCapital, safes: SAFES.length, date: new Date().toISOString() });
+            const refBody = JSON.stringify({ total: totalCapital, safes: SAFES.length, fiat: totalFiatUsd, cripto: totalCripto, bySafe: Object.fromEntries(safeRows.map(r => [r.name.replace(/[.$#\[\]\/]/g, '_'), Math.round(r.total)])), date: new Date().toISOString() });
             await firebaseJson('lastReport', {
               method: 'PUT',
               headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(refBody) },
