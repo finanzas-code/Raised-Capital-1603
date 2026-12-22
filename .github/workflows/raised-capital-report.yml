@@ -32,7 +32,8 @@ jobs:
           node << 'EOF'
           const https = require('https');
 
-          const MORALIS_KEY = process.env.MORALIS_KEY;
+          // Se limpian espacios, saltos de línea y comillas que se cuelan al pegar el secreto en GitHub
+          const MORALIS_KEY = (process.env.MORALIS_KEY || '').replace(/\s+/g, '').replace(/^["']+|["']+$/g, '');
           const SHEET_CSV_URL = process.env.SHEET_CSV_URL;
           const BREVO_KEY = process.env.BREVO_API_KEY;
           const APP_URL = process.env.APP_URL || 'https://raised-capital-1603.vercel.app';
